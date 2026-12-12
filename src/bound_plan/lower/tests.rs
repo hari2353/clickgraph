@@ -12129,8 +12129,70 @@ fn a_comprehension_reads_a_collected_maps_keys() {
         "WITH collect({letter: 'A', messageCount: 1}) AS results \
          RETURN [r IN results WHERE r.letter = 'A' | r.messageCount][0] AS m",
         &[
-            "arrayFilter(v2 -> v2['letter'] = 'A', w1.v0)",
-            "arrayMap(v1 -> v1['messageCount'],",
+            "arrayFilter(v2 -> CAST(v2['letter'] AS Nullable(String)) = 'A', w1.v0)",
+            "arrayMap(v1 -> CAST(v1['messageCount'] AS Nullable(Int64)),",
         ],
     );
+}
+
+/// The key read is typed as UNWIND's is (#1587), so the value is no
+/// `Dynamic`: ClickHouse refuses one in an ORDER BY / GROUP BY key (Code 44).
+#[test]
+fn a_comprehension_types_a_maps_key() {
+    has(
+        "WITH [{k: 2}, {k: 1}] AS ms UNWIND [r IN ms | r.k] AS v RETURN v ORDER BY v",
+        &["arrayMap(v1 -> CAST(v1['k'] AS Nullable(Int64)),"],
+    );
+    // Through a WITH alias of an unwound map key, and a `count()` alias.
+    has(
+        "UNWIND [{letter: 'A'}] AS p WITH p.letter AS l \
+         WITH collect({letter: l}) AS ms RETURN [m IN ms | m.letter][0] AS x",
+        &["arrayMap(v3 -> CAST(v3['letter'] AS Nullable(String)),"],
+    );
+    has(
+        "WITH count(*) AS c WITH collect({c: c}) AS ms RETURN [m IN ms | m.c][0] AS x",
+        &["arrayMap(v2 -> CAST(v2['c'] AS Nullable(Int64)),"],
+    );
+    // Values that share no type: refused as UNWIND's key read is, not
+    // lowered to a `Dynamic` order / group key (Code 44).
+    not_lowered(
+        "UNWIND [{k: 2}, {k: 'a'}] AS p RETURN [v IN p | v.k][0] AS x",
+        "a property of a map",
+    );
+}
+
+/// A collected map of node properties: typed once the columns' types are
+/// known (unit tests supply them via `column_types`; a live schema discovers
+/// them), so neither the filter nor the key read is a `Dynamic` (#1587).
+#[test]
+fn a_comprehension_types_a_collected_node_properties_key() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, name: full_name, country: country }
+      column_types: { user_id: UInt64, full_name: String, country: String }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let got = squash(&lowered(
+        "MATCH (u:User) WITH collect({n: u.name, c: u.country}) AS ms \
+         UNWIND [r IN ms WHERE r.c = 'USA' | r.n] AS n RETURN n ORDER BY n",
+        &schema,
+        &LowerOptions::default(),
+    ));
+    for part in [
+        "arrayFilter(v3 -> CAST(v3['c'] AS Nullable(String)) = 'USA', w1.v1)",
+        "arrayMap(v2 -> CAST(v2['n'] AS Nullable(String)),",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
 }
